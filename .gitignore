@@ -13,5 +13,4 @@ yarn-error.log*
 **/.firebase
 
 **/build
-**/dist
 .pnpm-debug.log
