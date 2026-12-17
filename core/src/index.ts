@@ -27,18 +27,19 @@ export type Path = ReadonlyArray<string | number>;
  * 
  * @typeparam S Type of a value of a state
  */
-export type SetStateAction<S> = (S | Immutable<S> | Promise<S | Immutable<S>>) | ((prevState: S) => (S | Immutable<S> | Promise<S | Immutable<S>>));
+export type SetStateAction<S> = (S | Immutable<S> | typeof none | Promise<S | Immutable<S>>) | ((prevState: S) => (S | Immutable<S> | typeof none | Promise<S | Immutable<S>>));
 
 /**
  * Type of an argument of [State.merge](#merge).
  * 
  * @typeparam S Type of a value of a state
  */
+type PartialStateActionValue<V> = V | Immutable<V> | typeof none;
 export type SetPartialStateAction<S> =
     S extends ReadonlyArray<(infer U)> ?
-    ReadonlyArray<U | Immutable<U>> | Record<number, U | Immutable<U>> | ((prevValue: S) => (ReadonlyArray<U | Immutable<U>> | Record<number, U | Immutable<U>>)) :
-    S extends object | string ? Partial<S | Immutable<S>> | ((prevValue: S) => Partial<S | Immutable<S>>) :
-    S | Immutable<S> | ((prevState: S) => (S | Immutable<S>));
+    ReadonlyArray<PartialStateActionValue<U>> | Record<number, PartialStateActionValue<U>> | ((prevValue: S) => (ReadonlyArray<PartialStateActionValue<U>> | Record<number, PartialStateActionValue<U>>)) :
+    S extends object ? { [K in keyof S]?: PartialStateActionValue<S[K]> } | ((prevValue: S) => { [K in keyof S]?: PartialStateActionValue<S[K]> }) :
+    PartialStateActionValue<S> | ((prevState: S) => PartialStateActionValue<S>);
 
 /**
  * Type of an argument of [hookstate](#hookstate) and [useHookstate](#useHookstate).
@@ -53,7 +54,7 @@ export type SetInitialStateAction<S> = S | Promise<S> | (() => S | Promise<S>)
  * 
  * [Learn more...](https://hookstate.js.org/docs/nested-state#deleting-existing-element)
  */
-export const none = Symbol('none') as StateValueAtPath;
+export const none: unique symbol = Symbol('none');
 
 /**
  * Return type of [State.keys](#readonly-keys).
@@ -73,7 +74,7 @@ export type InferStateKeysType<S> =
  */
 export type InferStateOrnullType<S, E> =
     S extends undefined ? undefined :
-    S extends null ? null : State<S, E>;
+    S extends null ? null : State<NonNullable<S>, E>;
 
 /**
  * Makes a value deep readonly
@@ -175,7 +176,9 @@ export interface StateMethods<S, E> {
      * `console.log(state.get({ stealth: true }))`.
      * If you use it, make sure you know what you are doing. 
      */
-    get(options?: { noproxy?: boolean, stealth?: boolean }): Immutable<S>;
+    get(): Immutable<S>;
+    get(options: { noproxy: true, stealth?: boolean }): S;
+    get(options: { noproxy?: false, stealth?: boolean }): Immutable<S>;
 
     /**
      * Sets new value for a state.
@@ -215,7 +218,7 @@ export interface StateMethods<S, E> {
      * 
      * @param key child property name or index
      */
-    nested<K extends keyof S>(key: K): State<S[K], E>;
+    nested<K extends keyof NonNullable<S>>(key: K): State<NonNullable<S>[K], E>;
 
     /**
      * If state value is null or undefined, returns state value.
@@ -225,6 +228,9 @@ export interface StateMethods<S, E> {
      * [Learn more...](https://hookstate.js.org/docs/nullable-state)
      */
     ornull: InferStateOrnullType<S, E>;
+
+    /** Serializes the state value, delegating to its value's toJSON method when present. */
+    toJSON(): S;
 }
 
 /**
@@ -286,13 +292,24 @@ export type InferReturnType<V> = V extends (...args: any) => (infer R) ? InferRe
  * [Learn more about local states...](https://hookstate.js.org/docs/local-state)
  * [Learn more about nested states...](https://hookstate.js.org/docs/nested-state)
  */
-export type State<S, E = {}> = __State<S, E> & StateMethods<S, E> & E & (
-    S extends ReadonlyArray<infer U> ? ReadonlyArray<State<U, E>> :
-    S extends object ? Omit<
-        { readonly [K in keyof Required<S>]: State<S[K], E>; },
-        keyof StateMethods<S, E> | InferKeysOfType<S, Function> | keyof E
-    > : {}
-);
+type IsAny<T> = 0 extends (1 & T) ? true : false;
+type StateNonFunctionKeys<S> = {
+    [K in keyof S]-?: IsAny<S[K]> extends true ? K : S[K] extends (...args: any) => any ? never : K;
+}[keyof S];
+type StateFunctionKeys<S> = {
+    [K in keyof S]-?: IsAny<S[K]> extends true ? never : S[K] extends (...args: any) => any ? K : never;
+}[keyof S];
+type StateObjectPart<S> = Extract<NonNullable<S>, object>;
+type StateArrayPart<S> = Extract<NonNullable<S>, ReadonlyArray<any>>;
+type InferStateChildren<S, E> = [StateArrayPart<S>] extends [never] ? [StateObjectPart<S>] extends [never] ? {} : Omit<{
+    readonly [K in StateNonFunctionKeys<StateObjectPart<S>>]: State<StateObjectPart<S>[K], E>;
+}, keyof StateMethods<S, E> | keyof E> : [StateArrayPart<S>] extends [readonly [infer H, ...infer T]] ? readonly [State<H, E>, ...{
+    [K in keyof T]: State<T[K], E>;
+}] : ReadonlyArray<State<StateArrayPart<S>[number], E>>;
+type InferStateBoundMethods<S, E> = {
+    readonly [K in Exclude<StateFunctionKeys<StateObjectPart<S>>, keyof StateMethods<S, E> | keyof E>]: StateObjectPart<S>[K];
+};
+export type State<S, E = {}> = __State<S, E> & StateMethods<S, E> & E & InferStateChildren<S, E> & InferStateBoundMethods<S, E>;
 
 /**
  * For extension developers only.
@@ -1203,7 +1220,9 @@ class Store implements Subscribable {
     }
 
     toJSON() {
-        throw new StateInvalidUsageError(RootPath, ErrorId.ToJson_Value);
+        const val = this.get(RootPath);
+        if (val && typeof val.toJSON === 'function') return val.toJSON();
+        return val;
     }
 }
 
@@ -1305,7 +1324,10 @@ class StateMethodsImpl<S, E> implements StateMethods<S, E>, Subscribable, Subscr
         return this.valueSource;
     }
 
-    get(options?: { noproxy?: boolean, stealth?: boolean, __internalAllowPromised?: boolean }): Immutable<S> {
+    get(): Immutable<S>;
+    get(options: { noproxy: true, stealth?: boolean, __internalAllowPromised?: boolean }): S;
+    get(options: { noproxy?: false, stealth?: boolean, __internalAllowPromised?: boolean }): Immutable<S>;
+    get(options?: { noproxy?: boolean, stealth?: boolean, __internalAllowPromised?: boolean }): S | Immutable<S> {
         const valueSource = this.getUntracked(options?.__internalAllowPromised)
         if (options?.stealth) {
             return valueSource as Immutable<S>;
@@ -1327,7 +1349,7 @@ class StateMethodsImpl<S, E> implements StateMethods<S, E>, Subscribable, Subscr
         }
         if (options?.noproxy) {
             this.valueUsedNoProxy = true
-            return valueSource as Immutable<S>;
+            return valueSource as S;
         }
         return this.valueUsed as Immutable<S>;
     }
@@ -1459,8 +1481,12 @@ class StateMethodsImpl<S, E> implements StateMethods<S, E>, Subscribable, Subscr
         }
     }
 
-    nested<K extends keyof S>(key: K): State<S[K], E> {
-        return this.child(key as string | number).self() as State<S[K], E>
+    nested<K extends keyof NonNullable<S>>(key: K): State<NonNullable<S>[K], E> {
+        const child = this.child(key as string | number);
+        if (child && typeof (child as any).self === 'function') {
+            return (child as any).self() as State<NonNullable<S>[K], E>;
+        }
+        return child as unknown as State<NonNullable<S>[K], E>;
     }
 
     rerender(paths: Path[]) {
@@ -1588,10 +1614,10 @@ class StateMethodsImpl<S, E> implements StateMethods<S, E>, Subscribable, Subscr
             return cachedChild;
         }
 
-        const valueSource = this.valueSource[key]
+        const valueSource = this.valueSource && this.valueSource[key]
         if (typeof valueSource === 'function') {
             // hitting a method of a custom type, should be no-op
-            throw new StateInvalidUsageError(this.path, ErrorId.GetProperty_Function)
+            return valueSource.bind(this.valueSource)
         }
         this.childrenCreated = this.childrenCreated || {};
         const child = this.childrenCreated[key];
@@ -1643,7 +1669,8 @@ class StateMethodsImpl<S, E> implements StateMethods<S, E>, Subscribable, Subscr
                 if (!Number.isInteger(index)) {
                     return undefined;
                 }
-                return this.child(index).get();
+                const child = this.child(index);
+                return child && typeof (child as any).get === 'function' ? (child as any).get() : child;
             },
             (target: object, key: PropertyKey, value: StateValueAtPath) => {
                 if (typeof key === 'symbol') {
@@ -1671,7 +1698,8 @@ class StateMethodsImpl<S, E> implements StateMethods<S, E>, Subscribable, Subscr
                     // allow clients to associate hidden cache with state values
                     return target[key];
                 }
-                return this.child(key).get();
+                const child = this.child(key);
+                return child && typeof (child as any).get === 'function' ? (child as any).get() : child;
             },
             (target: object, key: PropertyKey, value: StateValueAtPath) => {
                 if (typeof key === 'symbol') {
@@ -1698,7 +1726,13 @@ class StateMethodsImpl<S, E> implements StateMethods<S, E>, Subscribable, Subscr
                 return undefined
             }
             if (key === 'toJSON') {
-                throw new StateInvalidUsageError(this.path, ErrorId.ToJson_State);
+                return () => {
+                    const val = this.get();
+                    if (val && typeof (val as any).toJSON === 'function') {
+                        return (val as any).toJSON();
+                    }
+                    return val;
+                };
             }
 
             let nestedGetter = (prop: PropertyKey) => {
@@ -1812,6 +1846,14 @@ class StateMethodsImpl<S, E> implements StateMethods<S, E>, Subscribable, Subscr
         }
         return this.self() as InferStateOrnullType<S, E>;
     }
+
+    toJSON(): S {
+        const val = this.get();
+        if (val && typeof (val as any).toJSON === 'function') {
+            return (val as any).toJSON();
+        }
+        return val as S;
+    }
 }
 
 function proxyWrap(
@@ -1829,7 +1871,11 @@ function proxyWrap(
     const onInvalidUsage = (op: ErrorId) => {
         throw new StateInvalidUsageError(path, op)
     }
-    if (Object(targetBootstrap) !== targetBootstrap) {
+    if (Array.isArray(targetBootstrap)) {
+        // keep array
+    } else if (typeof targetBootstrap === 'function') {
+        // keep function
+    } else {
         targetBootstrap = {}
     }
     return new Proxy(targetBootstrap, {
@@ -1866,7 +1912,7 @@ function proxyWrap(
 
             if (Object(targetReal) === targetReal) {
                 const origin = Object.getOwnPropertyDescriptor(targetReal, p);
-                if (Array.isArray(targetReal) && p in Array.prototype) {
+                if (Array.isArray(targetReal) && (p in Array.prototype || p === 'length')) {
                     return origin;
                 }
                 return origin && {
